@@ -75,7 +75,7 @@ def artwork(artist, album):
         return ASSET
     key = f"{artist}|{album}".lower()
     if key in _art_mem:
-        return _art_mem[key]
+        return _art_mem[key] or ASSET
     try:
         with open(ART_CACHE) as f:
             cache = json.load(f)
