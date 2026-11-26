@@ -109,6 +109,101 @@ for the first user, `/run/user/0` for root).
 No desktop session on that machine? See [docs/headless-discord.md](docs/headless-discord.md)
 for running the Discord client on a virtual display (~500 MB RAM).
 
+## Deploying with an agent
+
+Written so an AI agent (or a person in a hurry) can deploy this without reading the rest.
+It is ordered and idempotent; only the steps marked **[HUMAN]** need a browser and a login.
+
+### Inputs — ask for all of them in one message
+
+| Input | Where it comes from |
+|---|---|
+| Discord Application ID (`client_id`) | **[HUMAN]** step 1 below |
+| Navidrome URL (`ND_URL`) | as reachable **from the machine that runs Discord**, e.g. `http://127.0.0.1:4533` |
+| API username + password (`ND_USER`, `ND_PASS`) | **[HUMAN]** step 2 — a dedicated non-admin account |
+| Navidrome username to filter (optional, `ND_FILTER_USER`) | the username of the account whose playback should show |
+
+### Runbook
+
+Everything runs on the machine where the Discord client is logged in — not on the Navidrome
+server, unless the two are the same host.
+
+```bash
+# 0. Preflight. Both must pass before anything else.
+python3 -V && (python3 -c 'import pypresence' 2>/dev/null || pip install pypresence)
+ls -l "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/discord-ipc-0"
+```
+
+No socket = the Discord client isn't running or belongs to another user: stop and fix that
+first (see [docs/headless-discord.md](docs/headless-discord.md) if the host has no desktop).
+`XDG_RUNTIME_DIR` must be that same user's runtime dir — `/run/user/1000` for the first
+user, `/run/user/0` for root.
+
+```bash
+# 1. [HUMAN] Create the Discord application `Navidrome`, copy its Application ID and
+#    upload a logo with the asset key `navidrome`. Ask only for the Application ID.
+
+# 2. [HUMAN] Create a regular (non-admin) Navidrome account for the script, e.g.
+#    `discord-rpc`, in Settings -> Users, and hand over its password.
+#    The CLI path needs a TTY and cannot be scripted:
+#      docker exec -it <navidrome-container> navidrome user create -u discord-rpc --name "Discord RPC"
+
+# 3. Install the script (re-running is safe; it overwrites).
+sudo install -m 755 navidrome-discord-presence.py /usr/local/bin/
+
+# 4. Write the config. Never echo the password into a shell history, a log or a chat:
+#    substitute the values and keep the file 600.
+sudo install -m 600 .env.example /etc/navidrome-presence.env
+sudoedit /etc/navidrome-presence.env        # or a python/sed one-liner; then verify:
+sudo stat -c '%a %n' /etc/navidrome-presence.env    # must print 600
+
+# 5. Verify the data source BEFORE starting the service. Both outcomes are a pass:
+#    a JSON payload means music is playing; "nothing playing" means the URL and the
+#    credentials work but nothing is streaming. An auth error means user/password.
+set -a; . /etc/navidrome-presence.env; set +a
+XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" \
+  navidrome-discord-presence.py --once
+
+# 6. Install and start the unit, then confirm the IPC handshake.
+sudo install -m 644 navidrome-discord-presence.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now navidrome-discord-presence
+sleep 10; systemctl is-active navidrome-discord-presence
+journalctl -u navidrome-discord-presence -n 20 --no-pager -o cat | grep -i 'connected to Discord'
+```
+
+Edit `ExecStart`, `EnvironmentFile`, `User` and `XDG_RUNTIME_DIR` in the unit if the paths
+differ from the defaults. Add `Requires=discord-headless.service` when Discord itself is a
+unit.
+
+```bash
+# 7. Prove it end to end: start playback in a client that reports to Navidrome, then
+XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" \
+  navidrome-discord-presence.py --once     # now prints the payload
+```
+
+The card is visible in the Discord profile popout within one poll. With no display on that
+host there is no headless way to read it — ask the owner to open their profile; `connected
+to Discord` only proves the socket, not the card.
+
+### Agent rules
+
+- **Never** print `ND_PASS` in output. Write it straight into the 600 file.
+- Use the dedicated account, never the owner's credentials.
+- The unit must run as the user that owns the IPC socket. If Discord runs as the login user,
+  prefer a `--user` unit so `XDG_RUNTIME_DIR` and the socket always match.
+- Check state, don't assume it: `systemctl is-active`, `stat -c %a`, `journalctl -o cat`.
+- `--once` prints a payload but the card never appears → the problem is on the Discord side.
+  Order: socket exists → service logs `connected to Discord` → **is Spotify playing?** (it
+  hides every other card) → restart only this service so it re-handshakes.
+- `nothing playing` while music *is* playing → the player isn't reporting to Navidrome
+  (scrobbling off, DLNA, playback outside it) or `ND_FILTER_USER` doesn't match. Not a
+  deploy failure; say so instead of reinstalling.
+- Don't restart or re-login Discord to fix a card; the presence scripts reconnect by
+  themselves (`Restart=always` after a crash).
+- Uninstall: `systemctl disable --now navidrome-discord-presence`, then remove
+  `/usr/local/bin/navidrome-discord-presence.py`, the unit and `/etc/navidrome-presence.env`.
+
 ## Troubleshooting
 
 | Symptom | Cause |
